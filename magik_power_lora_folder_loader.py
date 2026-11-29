@@ -511,7 +511,13 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
     del lora_folder
     for key, value in kwargs.items():
       key = key.upper()
-      if key.startswith("LORA_") and "on" in value and "lora" in value and "strength" in value:
+      if (
+        key.startswith("LORA_")
+        and isinstance(value, dict)
+        and "on" in value
+        and "lora" in value
+        and "strength" in value
+      ):
         strength_model = value["strength"]
         # A single strength value drives both model and clip unless a distinct strengthTwo
         # was supplied, in which case strength is model-only and strengthTwo is clip-only.
@@ -534,12 +540,12 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
     """Gets enabled loras of a node within a server prompt."""
     result = []
     for name, lora in prompt_node["inputs"].items():
-      if name.startswith("lora_") and lora["on"]:
-        lora_file = get_lora_by_filename(lora["lora"], log_node=cls.NAME)
+      if name.startswith("lora_") and isinstance(lora, dict) and lora.get("on"):
+        lora_file = get_lora_by_filename(lora.get("lora") or "", log_node=cls.NAME)
         if lora_file is not None:
           lora_dict = {
-            "name": lora["lora"],
-            "strength": lora["strength"],
+            "name": lora.get("lora"),
+            "strength": lora.get("strength"),
             "path": folder_paths.get_full_path("loras", lora_file),
           }
           if "strengthTwo" in lora:
@@ -564,5 +570,8 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
       if "trainedWords" not in info or not info["trainedWords"]:
         log_node_warn(NODE_NAME, f'No trained words listed for lora "{lora}".')
         continue
-      trained_words += [w for wi in info["trainedWords"][:max_each] if (wi and (w := wi["word"]))]
+      raw_words = info.get("trainedWords")
+      if not isinstance(raw_words, (list, tuple)):
+        raw_words = []
+      trained_words += trained_words_from_info({"trainedWords": raw_words[:max_each]})
     return trained_words
