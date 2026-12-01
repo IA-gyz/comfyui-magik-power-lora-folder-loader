@@ -13,8 +13,9 @@ dicts the original rgthree design used, via the V3 schema's accept_all_inputs, s
 itself needed no logic changes for this feature.
 
 This module also registers a small aiohttp route (GET /magik/power_lora_folder_loader/loras)
-that the frontend calls to list the loras inside a chosen folder (it also reports which of
-them already have trigger words saved, for the info-button badge).
+that the frontend calls to list the loras inside a chosen folder -- add ?recursive=true to
+also include its sub-folders (the "include_subfolders" toggle) -- and it reports which of
+them already have trigger words saved, for the info-button badge.
 
 CivitAI info: each row has an info button. Its dialog can fetch a lora's info from Civitai
 (matched by the file's SHA-256) and store it in the "<lora>.json" sidecar next to the lora,
@@ -450,11 +451,12 @@ def _register_folder_scan_route():
   @instance.routes.get("/magik/power_lora_folder_loader/loras")
   async def _magik_power_lora_folder_loader_loras(request):  # pylint: disable=unused-variable
     folder = request.rel_url.query.get("folder", ROOT_FOLDER_VALUE)
+    recursive = request.rel_url.query.get("recursive", "false").lower() == "true"
 
     def _scan():
       # The folder scan plus one sidecar read per lora can touch a big tree; keep it off the
       # event loop, same as the info routes below.
-      loras = scan_loras_in_folder(folder)
+      loras = scan_loras_in_folder(folder, recursive=recursive)
       # Drives the info-button badge: True when the lora's sidecar already has trigger words.
       return loras, {lora: lora_has_trigger_words(lora) for lora in loras}
 
@@ -514,6 +516,11 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
           options=folders,
           default=folders[0] if folders else ROOT_FOLDER_VALUE,
         ),
+        io.Boolean.Input(
+          "include_subfolders",
+          default=False,
+          tooltip="Also list loras in sub-folders of the selected folder (recursive).",
+        ),
         io.Model.Input("model", optional=True),
         io.Clip.Input("clip", optional=True),
       ],
@@ -524,18 +531,18 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
     )
 
   @classmethod
-  def validate_inputs(cls, lora_folder, model=None, clip=None, **kwargs):
+  def validate_inputs(cls, lora_folder, include_subfolders=False, model=None, clip=None, **kwargs):
     return True
 
   @classmethod
-  def execute(cls, model=None, clip=None, lora_folder=None, **kwargs):
+  def execute(cls, model=None, clip=None, lora_folder=None, include_subfolders=False, **kwargs):
     """Loops over the provided lora_* kwargs and applies the enabled ones in order.
 
-    `lora_folder` itself isn't used here -- it only drives which "lora_x" rows the JS
-    frontend auto-populates. The rows already carry their own resolved lora path, so
-    execution doesn't need to re-scan the folder.
+    `lora_folder` / `include_subfolders` themselves aren't used here -- they only drive which
+    "lora_x" rows the JS frontend auto-populates. The rows already carry their own resolved
+    lora path, so execution doesn't need to re-scan the folder.
     """
-    del lora_folder
+    del lora_folder, include_subfolders
     for key, value in kwargs.items():
       key = key.upper()
       if (
