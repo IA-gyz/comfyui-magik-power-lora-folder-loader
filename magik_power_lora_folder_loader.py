@@ -33,6 +33,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -355,24 +356,43 @@ def clear_civitai_info(lora_name):
 # Folder scanning
 # ---------------------------------------------------------------------------
 
-LORA_EXTENSIONS = (".safetensors", ".pt", ".ckpt", ".sft")
+# Match ComfyUI's own supported lora extensions (supported_pt_extensions on current ComfyUI,
+# supported_pt_formats on older releases) so .pth/.bin/.pkl/.pt2 files aren't silently dropped.
+# get_filename_list("loras") already filters by these; this check is a second line of defense.
+LORA_EXTENSIONS = tuple(
+  getattr(folder_paths, "supported_pt_extensions", None)
+  or getattr(folder_paths, "supported_pt_formats", None)
+  or (".safetensors", ".pt", ".ckpt", ".sft", ".pth", ".bin", ".pkl", ".pt2")
+)
 ROOT_FOLDER_VALUE = "."  # represents loras placed directly in a loras base dir, no subfolder
+
+
+def _natural_sort_key(s):
+  """Case-insensitive natural sort key: "apple" < "Zebra", "lora_2" < "lora_10"."""
+  return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", s)]
 
 
 def scan_lora_subfolders():
   """Returns a sorted list of subfolder paths (POSIX-style, relative to whichever loras base
   dir they live under) found across all registered loras directories, plus the root option.
-  Used to populate the "lora_folder" combo.
+  Used to populate the "lora_folder" combo. Symlinked folders are followed (like ComfyUI's own
+  file scan), with a realpath visited-set so a cyclic link can't loop forever.
   """
   found = {ROOT_FOLDER_VALUE}
   for base in folder_paths.get_folder_paths("loras"):
     if not os.path.isdir(base):
       continue
-    for root, dirs, _files in os.walk(base):
+    visited = set()
+    for root, dirs, _files in os.walk(base, followlinks=True):
       dirs[:] = [d for d in dirs if not d.startswith(".")]
       rel = os.path.relpath(root, base)
       found.add(ROOT_FOLDER_VALUE if rel == "." else rel.replace(os.sep, "/"))
-  return sorted(found)
+      real_root = os.path.realpath(root)
+      if real_root in visited:
+        dirs[:] = []  # symlink cycle: keep the folder entry, but don't descend again
+      else:
+        visited.add(real_root)
+  return sorted(found, key=_natural_sort_key)
 
 
 def scan_loras_in_folder(folder, recursive=False):
@@ -397,7 +417,7 @@ def scan_loras_in_folder(folder, recursive=False):
       match = parent == folder
     if match:
       results.append(rel)
-  return sorted(results)
+  return sorted(results, key=_natural_sort_key)
 
 
 def _register_folder_scan_route():
@@ -415,20 +435,9 @@ def _register_folder_scan_route():
   if instance is None or getattr(instance, "_magik_power_lora_folder_loader_route", False):
     return
 
-  @instance.routes.get("/magik/power_lora_folder_loader/loras")
-  async def _magik_power_lora_folder_loader_loras(request):  # pylint: disable=unused-variable
-    folder = request.rel_url.query.get("folder", ROOT_FOLDER_VALUE)
-    recursive = request.rel_url.query.get("recursive", "false").lower() == "true"
-    loras = scan_loras_in_folder(folder, recursive=recursive)
-    return web.json_response({
-      "folder": folder,
-      "loras": loras,
-      # Drives the info-button badge: True when the lora's sidecar already has trigger words.
-      "hasWords": {lora: lora_has_trigger_words(lora) for lora in loras},
-    })
-
   async def run_blocking(func, *args):
-    # Hashing and the Civitai request are blocking; keep them off the server's event loop.
+    # Blocking work (disk scans, sidecar reads, hashing, the Civitai request) stays off the
+    # server's event loop.
     return await asyncio.get_running_loop().run_in_executor(None, func, *args)
 
   async def lora_from_body(request):
@@ -437,6 +446,24 @@ def _register_folder_scan_route():
     except ValueError:
       return ""
     return payload.get("lora", "") if isinstance(payload, dict) else ""
+
+  @instance.routes.get("/magik/power_lora_folder_loader/loras")
+  async def _magik_power_lora_folder_loader_loras(request):  # pylint: disable=unused-variable
+    folder = request.rel_url.query.get("folder", ROOT_FOLDER_VALUE)
+
+    def _scan():
+      # The folder scan plus one sidecar read per lora can touch a big tree; keep it off the
+      # event loop, same as the info routes below.
+      loras = scan_loras_in_folder(folder)
+      # Drives the info-button badge: True when the lora's sidecar already has trigger words.
+      return loras, {lora: lora_has_trigger_words(lora) for lora in loras}
+
+    loras, has_words = await run_blocking(_scan)
+    return web.json_response({
+      "folder": folder,
+      "loras": loras,
+      "hasWords": has_words,
+    })
 
   @instance.routes.get("/magik/power_lora_folder_loader/info")
   async def _magik_power_lora_folder_loader_info(request):  # pylint: disable=unused-variable

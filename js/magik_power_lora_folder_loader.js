@@ -49,7 +49,7 @@ async function fetchLorasForFolder(folder) {
     return { loras: data.loras || [], hasWords: data.hasWords || {} };
   } catch (err) {
     console.warn(`[${NODE_TYPE}] Failed to fetch loras for folder "${folder}":`, err);
-    return { loras: [], hasWords: {} };
+    return null; // caller keeps the existing rows (and their on/strength state) untouched
   }
 }
 
@@ -517,13 +517,10 @@ async function refreshLoraRows(node, explicitSavedRows) {
   const token = (node._magikRefreshToken = (node._magikRefreshToken || 0) + 1);
   const fetched = await fetchLorasForFolder(folder);
   if (token !== node._magikRefreshToken) return;
+  if (!fetched) return; // fetch failed: leave the current rows (and their on/strength) as-is
   const { hasWords } = fetched;
-  // Non-recursive: keep only files whose direct parent directory is exactly the chosen folder.
-  const loras = fetched.loras.filter((p) => {
-    const slash = p.replace(/\\/g, "/").lastIndexOf("/");
-    const parent = slash === -1 ? "." : p.replace(/\\/g, "/").slice(0, slash);
-    return parent === folder;
-  });
+  // The backend already returns exactly the loras directly in the chosen folder, sorted.
+  const loras = fetched.loras;
 
   // Preserve on/strength state, matched by lora filename. On initial load this comes from the
   // saved workflow (explicitSavedRows); on a live folder switch or manual rescan it comes from
