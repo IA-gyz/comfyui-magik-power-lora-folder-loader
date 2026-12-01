@@ -1,36 +1,30 @@
 // Magik Power Lora Folder Loader -- frontend extension.
 //
-// Pairs with magik_power_lora_folder_loader.py. When the "lora_folder" combo changes (or on
-// node creation / workflow load / manual rescan), this fetches the loras in that folder from
-// the backend and builds one custom "row" widget per file: a checkbox (on/off) + a strength
-// stepper. Each row's widget.value is {on, lora, strength} -- sent to Python as the "lora_x"
-// input, matching the dict shape load_loras() expects.
+// Pairs with magik_power_lora_folder_loader.py. When the "lora_folder" combo or the
+// "include_subfolders" toggle changes (or on node creation / workflow load / manual rescan),
+// this fetches the loras in that folder from the backend and atomically replaces the row
+// state -- there is exactly one rows widget, so switching folders can never leave stale rows
+// from a previous folder behind.
 //
-// Each row also has an info button (a small "i" circle left of the strength stepper). It is
-// filled green when the lora's sidecar already has trigger words, and a dim outline otherwise.
-// Clicking it opens a dialog to fetch trigger words / base model / link from Civitai (by file
-// hash, via the backend), copy them, or clear them. The badge data comes from the folder-scan
-// route ("hasWords") and is kept in widget._hasWords -- it is never part of widget.value, so
-// it isn't serialized or sent to Python.
+// Row state lives in a single custom widget ("lora_rows") whose value is { rows: [...] } with
+// one { on, lora, strength } entry per lora file. That value is what gets serialized into
+// widgets_values, and each row is sent to Python as a "lora_x" input matching the dict shape
+// execute() expects. The widget draws all rows itself (checkbox + filename + info button +
+// strength stepper) and does its own hit-testing in mouse(), so node.widgets is never mutated
+// at runtime.
 //
-// This was adapted after comparing against rgthree-comfy's actual power_lora_loader.js. Two
-// things were brought in line with that reference:
-//   1. Serialization: saved lora-row state is read straight out of the standard
-//      `info.widgets_values` array in onConfigure (matching entries that carry a `.lora` key),
-//      the same way rgthree's own `configure()` override does it -- rather than a bolted-on
-//      custom property. Default LiteGraph serialization already writes each widget's value in
-//      order, so no onSerialize override is needed.
-//   2. Strength interaction: click the left/right arrows to step +/-0.05, click-and-drag the
-//      value to scrub it, or click without dragging to type an exact number.
-// rgthree's own version builds on internal classes (RgthreeBaseWidget, a hit-area dispatch
-// system, drawNumberWidgetPart/fitString canvas helpers) that live in files that weren't
-// provided and are tightly coupled to that package, so this re-implements the same behavior
-// directly with raw canvas draw + mouse handling instead of reusing those classes.
+// Each row has an info button (a small "i" circle left of the strength stepper). It is filled
+// green when the lora's sidecar already has trigger words, dim outline otherwise. Clicking it
+// opens a dialog to fetch trigger words / base model / link from Civitai (by file hash, via
+// the backend), copy them, or clear them. The badge map lives in rowsWidget._hasWords -- it is
+// never part of widget.value, so it isn't serialized or sent to Python.
 //
-// NOTE on portability: widget.mouse() below checks event.type for "down"/"move"/"up" suffixes
-// so it works whether your LiteGraph build fires "pointerdown" or "mousedown" style events. If
-// dragging feels off, check whether your build exposes a per-event `event.deltaX` (rgthree's
-// does) -- this uses it when present and falls back to a manual delta otherwise.
+// Strength interaction per row: click the left/right arrows to step +/-0.05, click-and-drag
+// the value to scrub it, or click without dragging to type an exact number.
+//
+// widget.mouse() checks event.type for "down"/"move"/"up" suffixes so it works whether the
+// LiteGraph build fires "pointerdown" or "mousedown" style events; drag deltas use
+// event.deltaX when present and fall back to a manual delta otherwise.
 
 import { app } from "../../scripts/app.js";
 
@@ -40,10 +34,14 @@ const INFO_ROUTE = "/magik/power_lora_folder_loader/info";
 const ROW_HEIGHT = 22;
 const STRENGTH_STEP = 0.05;
 const STRENGTH_DRAG_SCALE = 0.05;
+const ROWS_WIDGET_TYPE = "MAGIK_LORA_ROWS";
 
-async function fetchLorasForFolder(folder) {
+async function fetchLorasForFolder(folder, recursive) {
   try {
-    const resp = await fetch(`${LIST_LORAS_ROUTE}?folder=${encodeURIComponent(folder)}`);
+    const url =
+      `${LIST_LORAS_ROUTE}?folder=${encodeURIComponent(folder)}` +
+      `&recursive=${recursive ? "true" : "false"}`;
+    const resp = await fetch(url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     return { loras: data.loras || [], hasWords: data.hasWords || {} };
@@ -53,16 +51,33 @@ async function fetchLorasForFolder(folder) {
   }
 }
 
-function extractSavedLoraRows(widgetsValues) {
-  if (!Array.isArray(widgetsValues)) return [];
-  return widgetsValues.filter((v) => v && typeof v === "object" && typeof v.lora === "string");
+// ---------------------------------------------------------------------------------------
+// Widget lookup helpers
+// ---------------------------------------------------------------------------------------
+
+function getRowsWidget(node) {
+  return node.widgets?.find((w) => w.type === ROWS_WIDGET_TYPE);
 }
 
-function removeRowWidgets(node) {
-  if (!node.loraRowWidgets || !node.loraRowWidgets.length) return;
-  const toRemove = new Set(node.loraRowWidgets);
-  node.widgets = node.widgets.filter((w) => !toRemove.has(w));
-  node.loraRowWidgets = [];
+function getFolderWidget(node) {
+  return node.widgets?.find((w) => w.name === "lora_folder");
+}
+
+function getRecursiveWidget(node) {
+  return node.widgets?.find((w) => w.name === "include_subfolders");
+}
+
+// Saved row state comes from widgets_values: the current format is a single { rows: [...] }
+// entry (the rows widget's value); older workflows stored one { on, lora, strength } entry per
+// row, which we still accept.
+function savedRowsFromWidgetsValues(widgetsValues) {
+  if (!Array.isArray(widgetsValues)) return [];
+  for (const v of widgetsValues) {
+    if (v && Array.isArray(v.rows)) {
+      return v.rows.filter((r) => r && typeof r.lora === "string");
+    }
+  }
+  return widgetsValues.filter((v) => v && typeof v === "object" && typeof v.lora === "string");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -149,9 +164,8 @@ function closeInfoDialog() {
   activeInfoDialog = null;
 }
 
-function openInfoDialog(node, rowWidget) {
+function openInfoDialog(node, rowsWidget, lora) {
   closeInfoDialog();
-  const lora = rowWidget.value.lora;
 
   const overlay = el("div", {
     position: "fixed",
@@ -266,7 +280,7 @@ function openInfoDialog(node, rowWidget) {
     clearBtn.disabled = !hasData;
     if (info) {
       // keep the row's badge in sync with what's actually saved on disk
-      rowWidget._hasWords = currentWords.length > 0;
+      rowsWidget._hasWords = { ...(rowsWidget._hasWords || {}), [lora]: currentWords.length > 0 };
       node.setDirtyCanvas(true, true);
     }
   }
@@ -334,6 +348,11 @@ function openInfoDialog(node, rowWidget) {
   });
 }
 
+// ---------------------------------------------------------------------------------------
+// Rows widget: one custom widget that owns the whole { rows: [...] } state, draws every row,
+// and hit-tests mouse events itself.
+// ---------------------------------------------------------------------------------------
+
 function drawArrow(ctx, cx, cy, size, direction) {
   // direction: -1 points left, 1 points right
   ctx.beginPath();
@@ -344,19 +363,26 @@ function drawArrow(ctx, cx, cy, size, direction) {
   ctx.fill();
 }
 
-function makeLoraRowWidget(node, name, value) {
+function makeRowsWidget(node) {
   const widget = {
-    name,
-    type: "MAGIK_LORA_FOLDER_ROW",
-    value, // {on, lora, strength}
-    computeSize(width) {
-      return [width, ROW_HEIGHT];
-    },
+    name: "lora_rows",
+    type: ROWS_WIDGET_TYPE,
+    value: { rows: [] }, // serialized; sent to Python as "lora_x" inputs via the row entries
+    _hasWords: {}, // badge state only -- never serialized
+    _hits: [], // per-row hit rects, rebuilt on every draw
+    _widgetY: 0,
+    _dragRow: null,
+    _movedWhileDragging: false,
+    _lastDragX: 0,
     serializeValue() {
       return this.value;
     },
+    computeSize(width) {
+      return [width, (this.value.rows || []).length * ROW_HEIGHT];
+    },
     draw(ctx, drawNode, widgetWidth, y, widgetHeight) {
-      const H = widgetHeight || ROW_HEIGHT;
+      const rows = this.value.rows || [];
+      const H = ROW_HEIGHT;
       const margin = 8;
       const boxSize = 14;
       const arrowZone = 16;
@@ -364,138 +390,149 @@ function makeLoraRowWidget(node, name, value) {
       const strengthAreaWidth = arrowZone * 2 + valueZone;
       const infoZone = 20;
 
+      this._widgetY = y;
+      this._hits = [];
+
       ctx.save();
 
-      ctx.fillStyle = "rgba(255,255,255,0.04)";
-      ctx.fillRect(margin, y + 1, widgetWidth - margin * 2, H - 3);
+      rows.forEach((row, i) => {
+        const rowY = y + i * H;
+        const midY = rowY + H / 2;
 
-      // on/off checkbox
-      const boxX = margin + 4;
-      const boxY = y + (H - boxSize) / 2;
-      ctx.strokeStyle = "#999";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(boxX, boxY, boxSize, boxSize);
-      if (this.value.on) {
-        ctx.fillStyle = "#8fce00";
-        ctx.fillRect(boxX + 2, boxY + 2, boxSize - 4, boxSize - 4);
-      }
-      this._boxHit = { x: boxX, y: boxY, w: boxSize, h: boxSize };
+        ctx.fillStyle = "rgba(255,255,255,0.04)";
+        ctx.fillRect(margin, rowY + 1, widgetWidth - margin * 2, H - 3);
 
-      // filename label (ellipsized to fit)
-      const labelX = boxX + boxSize + 8;
-      const labelMaxWidth = widgetWidth - margin * 2 - boxSize - strengthAreaWidth - infoZone - 20;
-      ctx.font = "12px Arial";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = this.value.on ? "#dddddd" : "#777777";
-      const fullLabel = (this.value.lora || "").split("/").pop() || "";
-      let label = fullLabel;
-      while (label.length > 4 && ctx.measureText(label).width > labelMaxWidth) {
-        label = label.slice(0, -2);
-      }
-      if (label !== fullLabel) label += "\u2026";
-      ctx.fillText(label, labelX, y + H / 2);
-
-      // info button: filled green when this lora already has trigger words saved, dim outline
-      // otherwise. Clicking it opens the info dialog (see openInfoDialog).
-      const infoCX = widgetWidth - margin - strengthAreaWidth - infoZone / 2;
-      const infoCY = y + H / 2;
-      ctx.beginPath();
-      ctx.arc(infoCX, infoCY, 7, 0, Math.PI * 2);
-      if (this._hasWords) {
-        ctx.fillStyle = "#8fce00";
-        ctx.fill();
-      } else {
-        ctx.strokeStyle = "#777777";
+        // on/off checkbox
+        const boxX = margin + 4;
+        const boxY = rowY + (H - boxSize) / 2;
+        ctx.strokeStyle = "#999";
         ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-      ctx.fillStyle = this._hasWords ? "#1a1a1a" : "#999999";
-      ctx.font = "bold 11px Arial";
-      ctx.textAlign = "center";
-      ctx.fillText("i", infoCX, infoCY + 0.5);
-      ctx.textAlign = "left";
-      ctx.font = "12px Arial";
-      this._infoHit = { x: infoCX - 8, y: y + 2, w: 16, h: H - 5 };
+        ctx.strokeRect(boxX, boxY, boxSize, boxSize);
+        if (row.on) {
+          ctx.fillStyle = "#8fce00";
+          ctx.fillRect(boxX + 2, boxY + 2, boxSize - 4, boxSize - 4);
+        }
 
-      // strength stepper: [ < ] [ value ] [ > ]
-      const strengthX = widgetWidth - margin - strengthAreaWidth;
-      const strengthY = y + 2;
-      const strengthH = H - 5;
-      const midY = y + H / 2;
+        // filename label (ellipsized to fit)
+        const labelX = boxX + boxSize + 8;
+        const labelMaxWidth = widgetWidth - margin * 2 - boxSize - strengthAreaWidth - infoZone - 20;
+        ctx.font = "12px Arial";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = row.on ? "#dddddd" : "#777777";
+        const fullLabel = (row.lora || "").split("/").pop() || "";
+        let label = fullLabel;
+        while (label.length > 4 && ctx.measureText(label).width > labelMaxWidth) {
+          label = label.slice(0, -2);
+        }
+        if (label !== fullLabel) label += "\u2026";
+        ctx.fillText(label, labelX, midY);
 
-      ctx.fillStyle = "rgba(0,0,0,0.3)";
-      ctx.fillRect(strengthX, strengthY, strengthAreaWidth, strengthH);
-      ctx.strokeStyle = "#555";
-      ctx.strokeRect(strengthX, strengthY, strengthAreaWidth, strengthH);
+        // info button: filled green when this lora already has trigger words saved, dim
+        // outline otherwise. Clicking it opens the info dialog.
+        const infoCX = widgetWidth - margin - strengthAreaWidth - infoZone / 2;
+        ctx.beginPath();
+        ctx.arc(infoCX, midY, 7, 0, Math.PI * 2);
+        if (this._hasWords && this._hasWords[row.lora]) {
+          ctx.fillStyle = "#8fce00";
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = "#777777";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        ctx.fillStyle = this._hasWords && this._hasWords[row.lora] ? "#1a1a1a" : "#999999";
+        ctx.font = "bold 11px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText("i", infoCX, midY + 0.5);
+        ctx.textAlign = "left";
+        ctx.font = "12px Arial";
 
-      ctx.fillStyle = this.value.on ? "#bbbbbb" : "#666666";
-      drawArrow(ctx, strengthX + arrowZone / 2, midY, 8, -1);
-      drawArrow(ctx, strengthX + arrowZone + valueZone + arrowZone / 2, midY, 8, 1);
+        // strength stepper: [ < ] [ value ] [ > ]
+        const strengthX = widgetWidth - margin - strengthAreaWidth;
+        const strengthY = rowY + 2;
+        const strengthH = H - 5;
 
-      ctx.fillStyle = this.value.on ? "#ffffff" : "#777777";
-      ctx.textAlign = "center";
-      ctx.fillText(Number(this.value.strength).toFixed(2), strengthX + arrowZone + valueZone / 2, midY);
-      ctx.textAlign = "left";
+        ctx.fillStyle = "rgba(0,0,0,0.3)";
+        ctx.fillRect(strengthX, strengthY, strengthAreaWidth, strengthH);
+        ctx.strokeStyle = "#555";
+        ctx.strokeRect(strengthX, strengthY, strengthAreaWidth, strengthH);
 
-      this._decHit = { x: strengthX, y: strengthY, w: arrowZone, h: strengthH };
-      this._valHit = { x: strengthX + arrowZone, y: strengthY, w: valueZone, h: strengthH };
-      this._incHit = { x: strengthX + arrowZone + valueZone, y: strengthY, w: arrowZone, h: strengthH };
+        ctx.fillStyle = row.on ? "#bbbbbb" : "#666666";
+        drawArrow(ctx, strengthX + arrowZone / 2, midY, 8, -1);
+        drawArrow(ctx, strengthX + arrowZone + valueZone + arrowZone / 2, midY, 8, 1);
+
+        ctx.fillStyle = row.on ? "#ffffff" : "#777777";
+        ctx.textAlign = "center";
+        ctx.fillText(Number(row.strength).toFixed(2), strengthX + arrowZone + valueZone / 2, midY);
+        ctx.textAlign = "left";
+
+        this._hits.push({
+          box: { x: boxX, y: boxY, w: boxSize, h: boxSize },
+          info: { x: infoCX - 8, y: rowY + 2, w: 16, h: H - 5 },
+          dec: { x: strengthX, y: strengthY, w: arrowZone, h: strengthH },
+          val: { x: strengthX + arrowZone, y: strengthY, w: valueZone, h: strengthH },
+          inc: { x: strengthX + arrowZone + valueZone, y: strengthY, w: arrowZone, h: strengthH },
+        });
+      });
 
       ctx.restore();
     },
     mouse(event, pos, mouseNode) {
       const [x, y] = pos;
       const type = event.type || "";
+      const rowIdx = Math.floor((y - (this._widgetY || 0)) / ROW_HEIGHT);
+      const hits = this._hits[rowIdx];
+      const row = (this.value.rows || [])[rowIdx];
+      if (!hits || !row) return false;
       const within = (hit) =>
         hit && x >= hit.x && x <= hit.x + hit.w && y >= hit.y - 3 && y <= hit.y + hit.h + 3;
 
       if (type.endsWith("down")) {
-        if (within(this._boxHit)) {
-          this.value.on = !this.value.on;
+        if (within(hits.box)) {
+          row.on = !row.on;
           mouseNode.setDirtyCanvas(true, true);
           return true;
         }
-        if (within(this._infoHit)) {
-          openInfoDialog(mouseNode, this);
+        if (within(hits.info)) {
+          openInfoDialog(mouseNode, this, row.lora);
           return true;
         }
-        if (within(this._decHit)) {
-          this.value.strength = Math.round((this.value.strength - STRENGTH_STEP) * 100) / 100;
+        if (within(hits.dec)) {
+          row.strength = Math.round((row.strength - STRENGTH_STEP) * 100) / 100;
           mouseNode.setDirtyCanvas(true, true);
           return true;
         }
-        if (within(this._incHit)) {
-          this.value.strength = Math.round((this.value.strength + STRENGTH_STEP) * 100) / 100;
+        if (within(hits.inc)) {
+          row.strength = Math.round((row.strength + STRENGTH_STEP) * 100) / 100;
           mouseNode.setDirtyCanvas(true, true);
           return true;
         }
-        if (within(this._valHit)) {
-          this._dragging = true;
+        if (within(hits.val)) {
+          this._dragRow = rowIdx;
           this._movedWhileDragging = false;
           this._lastDragX = x;
           return true;
         }
       } else if (type.endsWith("move")) {
-        if (this._dragging) {
+        if (this._dragRow === rowIdx) {
           const dx = typeof event.deltaX === "number" ? event.deltaX : x - this._lastDragX;
           this._lastDragX = x;
           if (dx) {
             this._movedWhileDragging = true;
-            this.value.strength = Math.round((this.value.strength + dx * STRENGTH_DRAG_SCALE) * 100) / 100;
+            row.strength = Math.round((row.strength + dx * STRENGTH_DRAG_SCALE) * 100) / 100;
             mouseNode.setDirtyCanvas(true, true);
           }
           return true;
         }
       } else if (type.endsWith("up")) {
-        if (this._dragging) {
-          this._dragging = false;
+        if (this._dragRow === rowIdx) {
+          this._dragRow = null;
           if (!this._movedWhileDragging) {
-            // A plain click (no drag) on the value -- prompt for an exact number, same as
-            // rgthree's click-vs-drag distinction.
-            const entered = window.prompt("Strength", this.value.strength);
+            // A plain click (no drag) on the value -- prompt for an exact number.
+            const entered = window.prompt("Strength", row.strength);
             const parsed = entered === null ? null : parseFloat(entered);
             if (parsed !== null && !Number.isNaN(parsed)) {
-              this.value.strength = parsed;
+              row.strength = parsed;
               mouseNode.setDirtyCanvas(true, true);
             }
           }
@@ -510,45 +547,44 @@ function makeLoraRowWidget(node, name, value) {
   return widget;
 }
 
+// ---------------------------------------------------------------------------------------
+// Refresh: fetch the folder listing and atomically replace the rows state.
+// ---------------------------------------------------------------------------------------
+
 async function refreshLoraRows(node, explicitSavedRows) {
-  const folderWidget = node.widgets?.find((w) => w.name === "lora_folder");
+  const folderWidget = getFolderWidget(node);
+  const rowsWidget = getRowsWidget(node);
+  if (!rowsWidget) return;
   const folder = folderWidget ? folderWidget.value : ".";
+  const recursive = !!getRecursiveWidget(node)?.value;
   // Guard against out-of-order responses: only the newest refresh may touch the rows.
   const token = (node._magikRefreshToken = (node._magikRefreshToken || 0) + 1);
-  const fetched = await fetchLorasForFolder(folder);
+  const fetched = await fetchLorasForFolder(folder, recursive);
   if (token !== node._magikRefreshToken) return;
   if (!fetched) return; // fetch failed: leave the current rows (and their on/strength) as-is
-  const { hasWords } = fetched;
-  // The backend already returns exactly the loras directly in the chosen folder, sorted.
-  const loras = fetched.loras;
 
-  // Preserve on/strength state, matched by lora filename. On initial load this comes from the
+  // Preserve on/strength state, matched by lora path. On initial load this comes from the
   // saved workflow (explicitSavedRows); on a live folder switch or manual rescan it comes from
-  // whatever's currently on screen.
-  const priorSource = explicitSavedRows || (node.loraRowWidgets || []).map((w) => w.value);
+  // the rows currently in the widget.
+  const priorSource = explicitSavedRows || rowsWidget.value.rows || [];
   const savedByName = {};
   for (const row of priorSource) {
     if (row && row.lora) savedByName[row.lora] = row;
   }
 
-  removeRowWidgets(node);
-
-  node.loraRowWidgets = loras.map((loraPath, i) => {
-    const prior = savedByName[loraPath];
-    const value = {
-      on: prior ? !!prior.on : true,
-      lora: loraPath,
-      strength: prior ? prior.strength : 1.0,
-    };
-    const widget = makeLoraRowWidget(node, `lora_${i + 1}`, value);
-    widget._hasWords = !!hasWords[loraPath]; // drives the info-button badge (not serialized)
-    return widget;
-  });
-
-  if (node.computeSize) {
-    const size = node.computeSize();
-    node.size = [Math.max(node.size?.[0] || 0, size[0]), Math.max(size[1], node.size?.[1] || 0)];
-  }
+  // Atomic replace: the new state contains exactly the fetched loras -- rows from any
+  // previously selected folder are gone by construction.
+  rowsWidget.value = {
+    rows: fetched.loras.map((loraPath) => {
+      const prior = savedByName[loraPath];
+      return {
+        on: prior ? !!prior.on : true,
+        lora: loraPath,
+        strength: prior ? prior.strength : 1.0,
+      };
+    }),
+  };
+  rowsWidget._hasWords = fetched.hasWords; // drives the info-button badges (not serialized)
   node.setDirtyCanvas(true, true);
 }
 
@@ -562,19 +598,21 @@ app.registerExtension({
       const r = onNodeCreated?.apply(this, arguments);
 
       this.serialize_widgets = true;
-      this.loraRowWidgets = [];
       this._magikConfigured = false;
 
-      const folderWidget = this.widgets?.find((w) => w.name === "lora_folder");
-      if (folderWidget) {
-        const origCallback = folderWidget.callback;
-        folderWidget.callback = (...args) => {
-          origCallback?.apply(folderWidget, args);
-          refreshLoraRows(this);
-        };
-      }
-
       this.addWidget("button", "\uD83D\uDD04 Rescan Folder", null, () => refreshLoraRows(this));
+      makeRowsWidget(this);
+
+      for (const name of ["lora_folder", "include_subfolders"]) {
+        const w = this.widgets?.find((x) => x.name === name);
+        if (w) {
+          const origCallback = w.callback;
+          w.callback = (...args) => {
+            origCallback?.apply(w, args);
+            refreshLoraRows(this);
+          };
+        }
+      }
 
       // Defer: if this node is being created as part of a workflow load, onConfigure() fires
       // right after and calls refreshLoraRows() itself with the saved row state applied. If
@@ -590,7 +628,7 @@ app.registerExtension({
     nodeType.prototype.onConfigure = function (info) {
       const r = onConfigure?.apply(this, arguments);
       this._magikConfigured = true;
-      refreshLoraRows(this, extractSavedLoraRows(info?.widgets_values));
+      refreshLoraRows(this, savedRowsFromWidgetsValues(info?.widgets_values));
       return r;
     };
   },
