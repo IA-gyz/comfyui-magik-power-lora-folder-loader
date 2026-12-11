@@ -10,7 +10,8 @@ Unlike the original, this node adds real folder behavior: pick a lora subfolder 
 populates one on/off + strength row per lora file found directly in that folder -- no manual
 "add lora" step. Rows are still sent to Python as the same "lora_x": {on, lora, strength}
 dicts the original rgthree design used, via the V3 schema's accept_all_inputs, so execute()
-itself needed no logic changes for this feature.
+itself needed no logic changes for this feature. (The frontend's graphToPrompt patch expands
+the widget's {rows: [...]} value into lora_1..N prompt inputs -- see the .js file.)
 
 This module also registers a small aiohttp route (GET /magik/power_lora_folder_loader/loras)
 that the frontend calls to list the loras inside a chosen folder -- add ?recursive=true to
@@ -39,6 +40,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 
 import folder_paths
 from nodes import LoraLoader
@@ -46,6 +48,9 @@ from nodes import LoraLoader
 from comfy_api.latest import io
 
 NODE_NAME = "Magik Power Lora Folder Loader"
+
+# One shared loader; ComfyUI serializes execution, and LoraLoader is stateless per call.
+_LORA_LOADER = LoraLoader()
 
 
 # ---------------------------------------------------------------------------
@@ -103,23 +108,20 @@ def get_lora_by_filename(file_path, lora_paths=None, log_node=None):
 def get_lora_info_file_data(lora_filename, default=None):
   """Reads an optional sidecar JSON info file for a lora (same basename, .json extension)
   next to the lora file itself, if present. Expects a dict with a "trainedWords" list of
-  {"word": str} entries -- this is a simplified, self-contained stand-in for rgthree's
-  server-backed info-file system. Wire this into Magik's own CivitAI trigger-word fetcher
-  (as used by Magik LoRA Compare) if you want a shared source of trigger words.
+  {"word": str} entries. Built on top of read_sidecar()/sidecar_path_for() below so there is
+  a single source of truth for how sidecars are located and parsed.
   """
   default = default if default is not None else {}
   full_path = folder_paths.get_full_path("loras", lora_filename)
   if not full_path:
     return default
-  info_path = os.path.splitext(full_path)[0] + ".json"
-  if not os.path.isfile(info_path):
+  if not os.path.isfile(sidecar_path_for(full_path)):
     return default
-  try:
-    with open(info_path, "r", encoding="utf-8") as f:
-      return json.load(f)
-  except (OSError, json.JSONDecodeError) as e:
-    log_node_warn(NODE_NAME, f'Failed to read lora info file "{info_path}": {e}')
+  data, err = read_sidecar(full_path)
+  if err:
+    log_node_warn(NODE_NAME, f'Failed to read lora info file for "{lora_filename}": {err}')
     return default
+  return data
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +137,21 @@ CIVITAI_TIMEOUT_SECONDS = 15
 # key already in the file (from you or another tool) is left untouched.
 SIDECAR_OWNED_KEYS = ("trainedWords", "civitai", "sha256")
 
-_hash_cache = {}  # (full_path, mtime_ns, size) -> sha256 hex digest
+# Bounded LRU: (full_path, mtime_ns, size) -> sha256 hex digest.
+_HASH_CACHE_MAX = 64
+_hash_cache = OrderedDict()
+
+# Per-lora lock so concurrent fetch/clear requests can't clobber each other's
+# read-modify-write of the sidecar. Created lazily inside the event loop.
+_sidecar_locks = {}
+
+
+def _sidecar_lock(full_path):
+  lock = _sidecar_locks.get(full_path)
+  if lock is None:
+    lock = asyncio.Lock()
+    _sidecar_locks[full_path] = lock
+  return lock
 
 
 def resolve_lora_path(lora_name):
@@ -229,17 +245,22 @@ def lora_has_trigger_words(lora_name):
 
 
 def sha256_of_file(full_path):
-  """Streaming SHA-256 (loras can be hundreds of MB), cached by path + mtime + size."""
+  """Streaming SHA-256 (loras can be hundreds of MB), cached in a bounded LRU by
+  path + mtime + size so a long-running server with many loras doesn't grow without bound."""
   st = os.stat(full_path)
   key = (full_path, st.st_mtime_ns, st.st_size)
   cached = _hash_cache.get(key)
   if cached:
+    _hash_cache.move_to_end(key)
     return cached
   digest = hashlib.sha256()
   with open(full_path, "rb") as f:
     for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
       digest.update(chunk)
   _hash_cache[key] = digest.hexdigest()
+  _hash_cache.move_to_end(key)
+  while len(_hash_cache) > _HASH_CACHE_MAX:
+    _hash_cache.popitem(last=False)
   return _hash_cache[key]
 
 
@@ -248,7 +269,10 @@ def fetch_civitai_by_hash(sha256):
   and "couldn't reach Civitai" are deliberately different outcomes."""
   req = urllib.request.Request(
     CIVITAI_BY_HASH_URL.format(sha256=sha256),
-    headers={"User-Agent": "Magik-Power-Lora-Folder-Loader", "Accept": "application/json"},
+    headers={
+      "User-Agent": "Magik-Power-Lora-Folder-Loader/1.0",
+      "Accept": "application/json",
+    },
   )
   try:
     with urllib.request.urlopen(req, timeout=CIVITAI_TIMEOUT_SECONDS) as resp:
@@ -399,6 +423,8 @@ def scan_lora_subfolders():
 def scan_loras_in_folder(folder, recursive=False):
   """Returns the lora relative paths (as known to folder_paths, POSIX-style) whose parent
   directory matches `folder`. Non-recursive by default: only direct children of that folder.
+  With folder == ROOT_FOLDER_VALUE and recursive=True, all loras under every registered base
+  dir are returned (equivalent to "everything").
   """
   folder = (folder or ROOT_FOLDER_VALUE).strip().replace("\\", "/")
   while folder.startswith("./"):
@@ -411,7 +437,9 @@ def scan_loras_in_folder(folder, recursive=False):
       continue
     parent = os.path.dirname(rel_posix) or ROOT_FOLDER_VALUE
     if folder == ROOT_FOLDER_VALUE:
-      match = parent == ROOT_FOLDER_VALUE
+      # Root + recursive means "every lora everywhere"; root + non-recursive means
+      # "only loras sitting directly in a base dir".
+      match = recursive or parent == ROOT_FOLDER_VALUE
     elif recursive:
       match = parent == folder or parent.startswith(folder + "/")
     else:
@@ -474,12 +502,28 @@ def _register_folder_scan_route():
 
   @instance.routes.post("/magik/power_lora_folder_loader/info/fetch")
   async def _magik_power_lora_folder_loader_info_fetch(request):  # pylint: disable=unused-variable
-    status, body = await run_blocking(fetch_and_store_civitai_info, await lora_from_body(request))
+    lora = await lora_from_body(request)
+    full_path = resolve_lora_path(lora)
+    if full_path is None:
+      return web.json_response(
+        {"status": "error", "message": f'Unknown lora "{lora}".'}, status=404
+      )
+    # Serialize per-lora so a fetch racing a clear (or another fetch) can't interleave its
+    # read-modify-write of the sidecar.
+    async with _sidecar_lock(full_path):
+      status, body = await run_blocking(fetch_and_store_civitai_info, lora)
     return web.json_response(body, status=status)
 
   @instance.routes.post("/magik/power_lora_folder_loader/info/clear")
   async def _magik_power_lora_folder_loader_info_clear(request):  # pylint: disable=unused-variable
-    status, body = await run_blocking(clear_civitai_info, await lora_from_body(request))
+    lora = await lora_from_body(request)
+    full_path = resolve_lora_path(lora)
+    if full_path is None:
+      return web.json_response(
+        {"status": "error", "message": f'Unknown lora "{lora}".'}, status=404
+      )
+    async with _sidecar_lock(full_path):
+      status, body = await run_blocking(clear_civitai_info, lora)
     return web.json_response(body, status=status)
 
   instance._magik_power_lora_folder_loader_route = True
@@ -519,7 +563,10 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
         io.Boolean.Input(
           "include_subfolders",
           default=False,
-          tooltip="Also list loras in sub-folders of the selected folder (recursive).",
+          tooltip=(
+            "Also list loras in sub-folders of the selected folder. With the root folder "
+            "selected, this lists every lora in every registered loras directory."
+          ),
         ),
         io.Model.Input("model", optional=True),
         io.Clip.Input("clip", optional=True),
@@ -565,47 +612,63 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
         if value["on"] and (strength_model != 0 or strength_clip != 0):
           lora = get_lora_by_filename(value["lora"], log_node=cls.NAME)
           if model is not None and lora is not None:
-            model, clip = LoraLoader().load_lora(model, clip, lora, strength_model, strength_clip)
+            model, clip = _LORA_LOADER.load_lora(model, clip, lora, strength_model, strength_clip)
 
     return io.NodeOutput(model, clip)
 
   @classmethod
   def get_enabled_loras_from_prompt_node(cls, prompt_node: dict) -> list:
-    """Gets enabled loras of a node within a server prompt."""
+    """Gets enabled loras of a node within a server prompt. Mirrors execute()'s skip rule:
+    a row counts only when on and at least one of (model strength, clip strength) is non-zero.
+    """
     result = []
     for name, lora in prompt_node["inputs"].items():
-      if name.startswith("lora_") and isinstance(lora, dict) and lora.get("on"):
-        lora_file = get_lora_by_filename(lora.get("lora") or "", log_node=cls.NAME)
-        if lora_file is not None:
-          lora_dict = {
-            "name": lora.get("lora"),
-            "strength": lora.get("strength"),
-            "path": folder_paths.get_full_path("loras", lora_file),
-          }
-          if "strengthTwo" in lora:
-            lora_dict["strength_clip"] = lora["strengthTwo"]
-          result.append(lora_dict)
+      if not (name.startswith("lora_") and isinstance(lora, dict) and lora.get("on")):
+        continue
+      strength_model = lora.get("strength") or 0
+      strength_clip = lora.get("strengthTwo")
+      if strength_model == 0 and (strength_clip is None or strength_clip == 0):
+        continue
+      lora_file = get_lora_by_filename(lora.get("lora") or "", log_node=cls.NAME)
+      if lora_file is not None:
+        lora_dict = {
+          "name": lora.get("lora"),
+          "strength": lora.get("strength"),
+          "path": folder_paths.get_full_path("loras", lora_file),
+        }
+        if "strengthTwo" in lora:
+          lora_dict["strength_clip"] = lora["strengthTwo"]
+        result.append(lora_dict)
     return result
 
   @classmethod
   def get_enabled_triggers_from_prompt_node(cls, prompt_node: dict, max_each: int = 1):
-    """Gets trigger words up to the max for enabled loras of a node within a server prompt."""
+    """Gets trigger words up to the max for enabled loras of a node within a server prompt.
+    Missing-sidecar / no-words situations are aggregated into one warning each so a workflow
+    with many loras doesn't flood the console.
+    """
     loras = [l["name"] for l in cls.get_enabled_loras_from_prompt_node(prompt_node)]
     trained_words = []
+    missing_info = []
+    no_words = []
     for lora in loras:
       info = get_lora_info_file_data(lora, default={})
       if not info or not info.keys():
-        log_node_warn(
-          NODE_NAME,
-          f'No info found for lora "{lora}" when grabbing triggers. Add a matching '
-          '"<lora>.json" sidecar with a "trainedWords" list to enable this.'
-        )
-        continue
-      if "trainedWords" not in info or not info["trainedWords"]:
-        log_node_warn(NODE_NAME, f'No trained words listed for lora "{lora}".')
+        missing_info.append(lora)
         continue
       raw_words = info.get("trainedWords")
-      if not isinstance(raw_words, (list, tuple)):
-        raw_words = []
+      if not raw_words or not isinstance(raw_words, (list, tuple)):
+        no_words.append(lora)
+        continue
       trained_words += trained_words_from_info({"trainedWords": raw_words[:max_each]})
+    if missing_info:
+      log_node_warn(
+        NODE_NAME,
+        f'No info sidecar for {len(missing_info)} enabled lora(s): {", ".join(missing_info)}',
+      )
+    if no_words:
+      log_node_warn(
+        NODE_NAME,
+        f'No trained words for {len(no_words)} enabled lora(s): {", ".join(no_words)}',
+      )
     return trained_words

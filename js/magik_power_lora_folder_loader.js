@@ -6,12 +6,13 @@
 // state -- there is exactly one rows widget, so switching folders can never leave stale rows
 // from a previous folder behind.
 //
-// Row state lives in a single custom widget ("lora_rows") whose value is { rows: [...] } with
-// one { on, lora, strength } entry per lora file. That value is what gets serialized into
-// widgets_values, and each row is sent to Python as a "lora_x" input matching the dict shape
-// execute() expects. The widget draws all rows itself (checkbox + filename + info button +
-// strength stepper) and does its own hit-testing in mouse(), so node.widgets is never mutated
-// at runtime.
+// Row state lives in a single custom widget ("lora_rows") whose value is
+// { rows: [...], _version: 1 } with one { on, lora, strength } entry per lora file. That
+// value is what gets serialized into widgets_values. Because ComfyUI's prompt builder maps
+// widget *names* to input names, a single "lora_rows" widget would never reach Python as the
+// "lora_1..N" dicts execute() expects -- so this file also installs a graphToPrompt patch
+// (expandLoraRowsIntoPrompt) that copies each row into the node's prompt inputs as
+// lora_1, lora_2, ... immediately before the prompt is sent to the backend.
 //
 // Each row has an info button (a small "i" circle left of the strength stepper). It is filled
 // green when the lora's sidecar already has trigger words, dim outline otherwise. Clicking it
@@ -35,6 +36,8 @@ const ROW_HEIGHT = 22;
 const STRENGTH_STEP = 0.05;
 const STRENGTH_DRAG_SCALE = 0.05;
 const ROWS_WIDGET_TYPE = "MAGIK_LORA_ROWS";
+const ROWS_WIDGET_VERSION = 1;
+const REFRESH_DEBOUNCE_MS = 50;
 
 async function fetchLorasForFolder(folder, recursive) {
   try {
@@ -47,7 +50,7 @@ async function fetchLorasForFolder(folder, recursive) {
     return { loras: data.loras || [], hasWords: data.hasWords || {} };
   } catch (err) {
     console.warn(`[${NODE_TYPE}] Failed to fetch loras for folder "${folder}":`, err);
-    return null; // caller keeps the existing rows (and their on/strength state) untouched
+    return null; // caller keeps existing rows (or falls back to the saved workflow state)
   }
 }
 
@@ -67,9 +70,9 @@ function getRecursiveWidget(node) {
   return node.widgets?.find((w) => w.name === "include_subfolders");
 }
 
-// Saved row state comes from widgets_values: the current format is a single { rows: [...] }
-// entry (the rows widget's value); older workflows stored one { on, lora, strength } entry per
-// row, which we still accept.
+// Saved row state comes from widgets_values: the current format is a single
+// { rows: [...], _version: 1 } entry (the rows widget's value); older workflows stored one
+// { on, lora, strength } entry per row, which we still accept.
 function savedRowsFromWidgetsValues(widgetsValues) {
   if (!Array.isArray(widgetsValues)) return [];
   for (const v of widgetsValues) {
@@ -78,6 +81,69 @@ function savedRowsFromWidgetsValues(widgetsValues) {
     }
   }
   return widgetsValues.filter((v) => v && typeof v === "object" && typeof v.lora === "string");
+}
+
+// Per-node debounce so callback + onWidgetChanged (both fired by some LiteGraph builds) don't
+// trigger two round-trips for one user click.
+function scheduleRefresh(node) {
+  if (node._magikRefreshTimer) clearTimeout(node._magikRefreshTimer);
+  node._magikRefreshTimer = setTimeout(() => {
+    node._magikRefreshTimer = null;
+    refreshLoraRows(node);
+  }, REFRESH_DEBOUNCE_MS);
+}
+
+// ---------------------------------------------------------------------------------------
+// {rows: [...]} -> lora_1..N expansion for the prompt sent to the backend.
+// ---------------------------------------------------------------------------------------
+
+let _graphToPromptPatched = false;
+
+function patchGraphToPromptForLoraRows() {
+  if (_graphToPromptPatched) return;
+  if (typeof app.graphToPrompt !== "function") return;
+  _graphToPromptPatched = true;
+  const original = app.graphToPrompt;
+  app.graphToPrompt = async function (...args) {
+    const result = await original.apply(this, args);
+    try {
+      expandLoraRowsIntoPrompt(result);
+    } catch (err) {
+      console.warn(`[${NODE_TYPE}] Failed to expand lora rows into prompt:`, err);
+    }
+    return result;
+  };
+}
+
+function expandLoraRowsIntoPrompt(result) {
+  if (!result || !result.output) return;
+  const nodes = app.graph?._nodes || [];
+  const nodesById = {};
+  for (const n of nodes) nodesById[n.id] = n;
+
+  for (const nodeIdStr of Object.keys(result.output)) {
+    const node = nodesById[parseInt(nodeIdStr, 10)];
+    if (!node || node.type !== NODE_TYPE) continue;
+    const rowsWidget = getRowsWidget(node);
+    if (!rowsWidget) continue;
+
+    const nodeOutput = result.output[nodeIdStr];
+    const inputs = nodeOutput.inputs || (nodeOutput.inputs = {});
+    // Strip any previous expansion (including the raw "lora_rows" widget value, which
+    // starts with "lora_" too) so stale rows can never linger in the prompt.
+    for (const k of Object.keys(inputs)) {
+      if (k.startsWith("lora_")) delete inputs[k];
+    }
+    const rows = rowsWidget.value?.rows || [];
+    rows.forEach((row, i) => {
+      if (!row || typeof row.lora !== "string") return;
+      inputs[`lora_${i + 1}`] = {
+        on: !!row.on,
+        lora: row.lora,
+        strength: Number(row.strength) || 0,
+      };
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -367,7 +433,7 @@ function makeRowsWidget(node) {
   const widget = {
     name: "lora_rows",
     type: ROWS_WIDGET_TYPE,
-    value: { rows: [] }, // serialized; sent to Python as "lora_x" inputs via the row entries
+    value: { rows: [], _version: ROWS_WIDGET_VERSION }, // serialized; expanded to lora_x on prompt
     _hasWords: {}, // badge state only -- never serialized
     _hits: [], // per-row hit rects, rebuilt on every draw
     _widgetY: 0,
@@ -378,7 +444,10 @@ function makeRowsWidget(node) {
       return this.value;
     },
     computeSize(width) {
-      return [width, (this.value.rows || []).length * ROW_HEIGHT];
+      const rows = (this.value && this.value.rows) || [];
+      // Minimum one row so an empty folder still renders (and shows the placeholder line)
+      // instead of collapsing to a zero-height widget.
+      return [width, Math.max(rows.length, 1) * ROW_HEIGHT];
     },
     draw(ctx, drawNode, widgetWidth, y, widgetHeight) {
       const rows = this.value.rows || [];
@@ -394,6 +463,15 @@ function makeRowsWidget(node) {
       this._hits = [];
 
       ctx.save();
+
+      if (rows.length === 0) {
+        ctx.font = "12px Arial";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#888888";
+        ctx.fillText("No LoRAs in this folder.", margin, y + H / 2);
+        ctx.restore();
+        return;
+      }
 
       rows.forEach((row, i) => {
         const rowY = y + i * H;
@@ -480,6 +558,39 @@ function makeRowsWidget(node) {
     mouse(event, pos, mouseNode) {
       const [x, y] = pos;
       const type = event.type || "";
+      const dragging = this._dragRow !== null && this._dragRow !== undefined;
+
+      // Ongoing drag (or its release) is handled first, regardless of which row the cursor is
+      // over, so scrubbing doesn't silently stop when the pointer crosses a row boundary and
+      // a release outside the original row still ends the drag cleanly.
+      if (type.endsWith("move") && dragging) {
+        const dragRow = (this.value.rows || [])[this._dragRow];
+        if (dragRow) {
+          const dx = typeof event.deltaX === "number" ? event.deltaX : x - this._lastDragX;
+          this._lastDragX = x;
+          if (dx) {
+            this._movedWhileDragging = true;
+            dragRow.strength = Math.round((dragRow.strength + dx * STRENGTH_DRAG_SCALE) * 100) / 100;
+            mouseNode.setDirtyCanvas(true, true);
+          }
+        }
+        return true;
+      }
+      if (type.endsWith("up") && dragging) {
+        const dragRow = (this.value.rows || [])[this._dragRow];
+        this._dragRow = null;
+        if (!this._movedWhileDragging && dragRow) {
+          // A plain click (no drag) on the value -- prompt for an exact number.
+          const entered = window.prompt("Strength", dragRow.strength);
+          const parsed = entered === null ? null : parseFloat(entered);
+          if (parsed !== null && !Number.isNaN(parsed)) {
+            dragRow.strength = parsed;
+            mouseNode.setDirtyCanvas(true, true);
+          }
+        }
+        return true;
+      }
+
       const rowIdx = Math.floor((y - (this._widgetY || 0)) / ROW_HEIGHT);
       const hits = this._hits[rowIdx];
       const row = (this.value.rows || [])[rowIdx];
@@ -488,6 +599,7 @@ function makeRowsWidget(node) {
         hit && x >= hit.x && x <= hit.x + hit.w && y >= hit.y - 3 && y <= hit.y + hit.h + 3;
 
       if (type.endsWith("down")) {
+        this._dragRow = null; // clear stale drag state from a missed "up" event
         if (within(hits.box)) {
           row.on = !row.on;
           mouseNode.setDirtyCanvas(true, true);
@@ -513,31 +625,6 @@ function makeRowsWidget(node) {
           this._lastDragX = x;
           return true;
         }
-      } else if (type.endsWith("move")) {
-        if (this._dragRow === rowIdx) {
-          const dx = typeof event.deltaX === "number" ? event.deltaX : x - this._lastDragX;
-          this._lastDragX = x;
-          if (dx) {
-            this._movedWhileDragging = true;
-            row.strength = Math.round((row.strength + dx * STRENGTH_DRAG_SCALE) * 100) / 100;
-            mouseNode.setDirtyCanvas(true, true);
-          }
-          return true;
-        }
-      } else if (type.endsWith("up")) {
-        if (this._dragRow === rowIdx) {
-          this._dragRow = null;
-          if (!this._movedWhileDragging) {
-            // A plain click (no drag) on the value -- prompt for an exact number.
-            const entered = window.prompt("Strength", row.strength);
-            const parsed = entered === null ? null : parseFloat(entered);
-            if (parsed !== null && !Number.isNaN(parsed)) {
-              row.strength = parsed;
-              mouseNode.setDirtyCanvas(true, true);
-            }
-          }
-          return true;
-        }
       }
       return false;
     },
@@ -561,7 +648,19 @@ async function refreshLoraRows(node, explicitSavedRows) {
   const token = (node._magikRefreshToken = (node._magikRefreshToken || 0) + 1);
   const fetched = await fetchLorasForFolder(folder, recursive);
   if (token !== node._magikRefreshToken) return;
-  if (!fetched) return; // fetch failed: leave the current rows (and their on/strength) as-is
+  if (!fetched) {
+    // Fetch failed. On initial load we still have the saved workflow rows in
+    // explicitSavedRows -- apply them so a transient server error doesn't render an empty
+    // node. A live folder switch keeps the current rows (and their on/strength state).
+    if (explicitSavedRows && explicitSavedRows.length) {
+      rowsWidget.value = {
+        rows: explicitSavedRows.map((r) => ({ on: !!r.on, lora: r.lora, strength: r.strength })),
+        _version: ROWS_WIDGET_VERSION,
+      };
+      node.setDirtyCanvas(true, true);
+    }
+    return;
+  }
 
   // Preserve on/strength state, matched by lora path. On initial load this comes from the
   // saved workflow (explicitSavedRows); on a live folder switch or manual rescan it comes from
@@ -583,6 +682,7 @@ async function refreshLoraRows(node, explicitSavedRows) {
         strength: prior ? prior.strength : 1.0,
       };
     }),
+    _version: ROWS_WIDGET_VERSION,
   };
   rowsWidget._hasWords = fetched.hasWords; // drives the info-button badges (not serialized)
   node.setDirtyCanvas(true, true);
@@ -592,6 +692,9 @@ app.registerExtension({
   name: "Magik.PowerLoraFolderLoader",
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
+
+    // Install the {rows} -> lora_x prompt-expansion hook once, before any node exists.
+    patchGraphToPromptForLoraRows();
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -609,7 +712,7 @@ app.registerExtension({
           const origCallback = w.callback;
           w.callback = (...args) => {
             origCallback?.apply(w, args);
-            refreshLoraRows(this);
+            scheduleRefresh(this);
           };
         }
       }
@@ -621,6 +724,17 @@ app.registerExtension({
         if (!this._magikConfigured) refreshLoraRows(this);
       }, 32);
 
+      return r;
+    };
+
+    // Some LiteGraph builds don't reliably fire the boolean/combo widget's callback, so also
+    // listen to onWidgetChanged. scheduleRefresh debounces the two into a single round-trip.
+    const onWidgetChanged = nodeType.prototype.onWidgetChanged;
+    nodeType.prototype.onWidgetChanged = function (name, value, oldValue, widget) {
+      const r = onWidgetChanged?.apply(this, arguments);
+      if (name === "lora_folder" || name === "include_subfolders") {
+        scheduleRefresh(this);
+      }
       return r;
     };
 
