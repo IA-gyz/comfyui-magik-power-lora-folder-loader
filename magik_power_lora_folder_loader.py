@@ -20,7 +20,7 @@ them already have trigger words saved, for the info-button badge.
 
 CivitAI info: each row has an info button. Its dialog can fetch a lora's info from Civitai
 (matched by the file's SHA-256) and store it in the "<lora>.json" sidecar next to the lora,
-in the same {"trainedWords": [{"word": ...}]} shape get_lora_info_file_data() already reads.
+in the same {"trainedWords": [{"word": ...}]} shape the info routes already read.
 Routes: GET  /magik/power_lora_folder_loader/info?lora=<name>
         POST /magik/power_lora_folder_loader/info/fetch   {"lora": "<name>"}
         POST /magik/power_lora_folder_loader/info/clear   {"lora": "<name>"}
@@ -37,6 +37,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -51,6 +52,10 @@ NODE_NAME = "Magik Power Lora Folder Loader"
 
 # One shared loader; ComfyUI serializes execution, and LoraLoader is stateless per call.
 _LORA_LOADER = LoraLoader()
+
+# Set once the "no model connected" warning has been printed, so repeated runs of a
+# misconfigured workflow don't flood the console. Tests reset it.
+_WARNED_NO_MODEL = False
 
 
 # ---------------------------------------------------------------------------
@@ -105,25 +110,6 @@ def get_lora_by_filename(file_path, lora_paths=None, log_node=None):
   return None
 
 
-def get_lora_info_file_data(lora_filename, default=None):
-  """Reads an optional sidecar JSON info file for a lora (same basename, .json extension)
-  next to the lora file itself, if present. Expects a dict with a "trainedWords" list of
-  {"word": str} entries. Built on top of read_sidecar()/sidecar_path_for() below so there is
-  a single source of truth for how sidecars are located and parsed.
-  """
-  default = default if default is not None else {}
-  full_path = folder_paths.get_full_path("loras", lora_filename)
-  if not full_path:
-    return default
-  if not os.path.isfile(sidecar_path_for(full_path)):
-    return default
-  data, err = read_sidecar(full_path)
-  if err:
-    log_node_warn(NODE_NAME, f'Failed to read lora info file for "{lora_filename}": {err}')
-    return default
-  return data
-
-
 # ---------------------------------------------------------------------------
 # CivitAI info (stored in the <lora>.json sidecar)
 # ---------------------------------------------------------------------------
@@ -140,6 +126,9 @@ SIDECAR_OWNED_KEYS = ("trainedWords", "civitai", "sha256")
 # Bounded LRU: (full_path, mtime_ns, size) -> sha256 hex digest.
 _HASH_CACHE_MAX = 64
 _hash_cache = OrderedDict()
+# sha256_of_file() runs on the executor's thread pool, so guard the cache mutations:
+# an eviction racing another thread's lookup could otherwise raise KeyError.
+_hash_cache_lock = threading.Lock()
 
 # Per-lora lock so concurrent fetch/clear requests can't clobber each other's
 # read-modify-write of the sidecar. Created lazily inside the event loop.
@@ -246,22 +235,26 @@ def lora_has_trigger_words(lora_name):
 
 def sha256_of_file(full_path):
   """Streaming SHA-256 (loras can be hundreds of MB), cached in a bounded LRU by
-  path + mtime + size so a long-running server with many loras doesn't grow without bound."""
+  path + mtime + size so a long-running server with many loras doesn't grow without bound.
+  The expensive read/hash happens outside the lock; only cache access is serialized."""
   st = os.stat(full_path)
   key = (full_path, st.st_mtime_ns, st.st_size)
-  cached = _hash_cache.get(key)
-  if cached:
-    _hash_cache.move_to_end(key)
-    return cached
+  with _hash_cache_lock:
+    cached = _hash_cache.get(key)
+    if cached:
+      _hash_cache.move_to_end(key)
+      return cached
   digest = hashlib.sha256()
   with open(full_path, "rb") as f:
     for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
       digest.update(chunk)
-  _hash_cache[key] = digest.hexdigest()
-  _hash_cache.move_to_end(key)
-  while len(_hash_cache) > _HASH_CACHE_MAX:
-    _hash_cache.popitem(last=False)
-  return _hash_cache[key]
+  hex_digest = digest.hexdigest()
+  with _hash_cache_lock:
+    _hash_cache[key] = hex_digest
+    _hash_cache.move_to_end(key)
+    while len(_hash_cache) > _HASH_CACHE_MAX:
+      _hash_cache.popitem(last=False)
+  return hex_digest
 
 
 def fetch_civitai_by_hash(sha256):
@@ -270,7 +263,7 @@ def fetch_civitai_by_hash(sha256):
   req = urllib.request.Request(
     CIVITAI_BY_HASH_URL.format(sha256=sha256),
     headers={
-      "User-Agent": "Magik-Power-Lora-Folder-Loader/1.0",
+      "User-Agent": "Magik-Power-Lora-Folder-Loader/1.1",
       "Accept": "application/json",
     },
   )
@@ -291,7 +284,7 @@ def fetch_civitai_by_hash(sha256):
 
 def build_civitai_fields(payload, sha256):
   """Turns a Civitai model-version payload into the sidecar keys this feature owns. trainedWords
-  is written as [{"word": ...}] so get_enabled_triggers_from_prompt_node reads it unchanged."""
+  is written as [{"word": ...}] so trained_words_from_info() reads it unchanged."""
   words = []
   for word in payload.get("trainedWords") or []:
     if isinstance(word, str) and word.strip() and {"word": word.strip()} not in words:
@@ -399,24 +392,22 @@ def _natural_sort_key(s):
 
 def scan_lora_subfolders():
   """Returns a sorted list of subfolder paths (POSIX-style, relative to whichever loras base
-  dir they live under) found across all registered loras directories, plus the root option.
-  Used to populate the "lora_folder" combo. Symlinked folders are followed (like ComfyUI's own
-  file scan), with a realpath visited-set so a cyclic link can't loop forever.
+  dir they live under) that contain at least one lora file -- directly or inside a sub-folder
+  -- found across all registered loras directories, plus the root option. Used to populate the
+  "lora_folder" combo. Built from folder_paths' own lora listing, so the combo never offers
+  empty folders and always agrees with what scan_loras_in_folder() can return. Dot-folders are
+  skipped, matching ComfyUI's hidden-file conventions.
   """
   found = {ROOT_FOLDER_VALUE}
-  for base in folder_paths.get_folder_paths("loras"):
-    if not os.path.isdir(base):
+  for rel in folder_paths.get_filename_list("loras"):
+    rel_posix = rel.replace(os.sep, "/")
+    if not rel_posix.lower().endswith(LORA_EXTENSIONS):
       continue
-    visited = set()
-    for root, dirs, _files in os.walk(base, followlinks=True):
-      dirs[:] = [d for d in dirs if not d.startswith(".")]
-      rel = os.path.relpath(root, base)
-      found.add(ROOT_FOLDER_VALUE if rel == "." else rel.replace(os.sep, "/"))
-      real_root = os.path.realpath(root)
-      if real_root in visited:
-        dirs[:] = []  # symlink cycle: keep the folder entry, but don't descend again
-      else:
-        visited.add(real_root)
+    parts = rel_posix.split("/")
+    if any(part.startswith(".") for part in parts[:-1]):
+      continue  # inside a dot-folder: not offered as a combo option
+    for depth in range(1, len(parts)):
+      found.add("/".join(parts[:depth]))
   return sorted(found, key=_natural_sort_key)
 
 
@@ -456,11 +447,13 @@ def _register_folder_scan_route():
   try:
     from aiohttp import web
     from server import PromptServer
-  except ImportError as e:
-    log_node_warn(NODE_NAME, f"Could not import server/aiohttp to register folder-scan route: {e}")
+    instance = PromptServer.instance
+  except (ImportError, AttributeError) as e:
+    # AttributeError: no server instance yet (e.g. imported outside the normal startup
+    # flow). Either way there is nothing to register against -- skip quietly rather than
+    # failing the whole pack import.
+    log_node_warn(NODE_NAME, f"Could not register folder-scan route: {e}")
     return
-
-  instance = PromptServer.instance
   if instance is None or getattr(instance, "_magik_power_lora_folder_loader_route", False):
     return
 
@@ -578,7 +571,7 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
     )
 
   @classmethod
-  def validate_inputs(cls, lora_folder, include_subfolders=False, model=None, clip=None, **kwargs):
+  def validate_inputs(cls, lora_folder=None, include_subfolders=False, model=None, clip=None, **kwargs):
     return True
 
   @classmethod
@@ -590,6 +583,8 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
     lora path, so execution doesn't need to re-scan the folder.
     """
     del lora_folder, include_subfolders
+    global _WARNED_NO_MODEL
+    skipped_no_model = False
     for key, value in kwargs.items():
       key = key.upper()
       if (
@@ -611,64 +606,19 @@ class MagikPowerLoraFolderLoader(io.ComfyNode):
           strength_clip = strength_clip if strength_clip is not None else strength_model
         if value["on"] and (strength_model != 0 or strength_clip != 0):
           lora = get_lora_by_filename(value["lora"], log_node=cls.NAME)
-          if model is not None and lora is not None:
-            model, clip = _LORA_LOADER.load_lora(model, clip, lora, strength_model, strength_clip)
+          if lora is None:
+            continue
+          if model is None:
+            skipped_no_model = True
+            continue
+          model, clip = _LORA_LOADER.load_lora(model, clip, lora, strength_model, strength_clip)
+
+    if skipped_no_model and not _WARNED_NO_MODEL:
+      _WARNED_NO_MODEL = True
+      log_node_warn(
+        NODE_NAME,
+        "Enabled lora rows were skipped because the 'model' input isn't connected. "
+        "Connect a model (e.g. from a checkpoint loader) for the loras to apply.",
+      )
 
     return io.NodeOutput(model, clip)
-
-  @classmethod
-  def get_enabled_loras_from_prompt_node(cls, prompt_node: dict) -> list:
-    """Gets enabled loras of a node within a server prompt. Mirrors execute()'s skip rule:
-    a row counts only when on and at least one of (model strength, clip strength) is non-zero.
-    """
-    result = []
-    for name, lora in prompt_node["inputs"].items():
-      if not (name.startswith("lora_") and isinstance(lora, dict) and lora.get("on")):
-        continue
-      strength_model = lora.get("strength") or 0
-      strength_clip = lora.get("strengthTwo")
-      if strength_model == 0 and (strength_clip is None or strength_clip == 0):
-        continue
-      lora_file = get_lora_by_filename(lora.get("lora") or "", log_node=cls.NAME)
-      if lora_file is not None:
-        lora_dict = {
-          "name": lora.get("lora"),
-          "strength": lora.get("strength"),
-          "path": folder_paths.get_full_path("loras", lora_file),
-        }
-        if "strengthTwo" in lora:
-          lora_dict["strength_clip"] = lora["strengthTwo"]
-        result.append(lora_dict)
-    return result
-
-  @classmethod
-  def get_enabled_triggers_from_prompt_node(cls, prompt_node: dict, max_each: int = 1):
-    """Gets trigger words up to the max for enabled loras of a node within a server prompt.
-    Missing-sidecar / no-words situations are aggregated into one warning each so a workflow
-    with many loras doesn't flood the console.
-    """
-    loras = [l["name"] for l in cls.get_enabled_loras_from_prompt_node(prompt_node)]
-    trained_words = []
-    missing_info = []
-    no_words = []
-    for lora in loras:
-      info = get_lora_info_file_data(lora, default={})
-      if not info or not info.keys():
-        missing_info.append(lora)
-        continue
-      raw_words = info.get("trainedWords")
-      if not raw_words or not isinstance(raw_words, (list, tuple)):
-        no_words.append(lora)
-        continue
-      trained_words += trained_words_from_info({"trainedWords": raw_words[:max_each]})
-    if missing_info:
-      log_node_warn(
-        NODE_NAME,
-        f'No info sidecar for {len(missing_info)} enabled lora(s): {", ".join(missing_info)}',
-      )
-    if no_words:
-      log_node_warn(
-        NODE_NAME,
-        f'No trained words for {len(no_words)} enabled lora(s): {", ".join(no_words)}',
-      )
-    return trained_words

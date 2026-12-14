@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-magik-power-lora-folder-loader"
-version = "1.0.0"
+version = "1.1.0"
 description = 'Magik Power Lora Folder Loader'
 authors = [{name = "IA-gyz"}]
 license = {text = "MIT"}

@@ -129,10 +129,12 @@ function expandLoraRowsIntoPrompt(result) {
 
     const nodeOutput = result.output[nodeIdStr];
     const inputs = nodeOutput.inputs || (nodeOutput.inputs = {});
-    // Strip any previous expansion (including the raw "lora_rows" widget value, which
-    // starts with "lora_" too) so stale rows can never linger in the prompt.
+    // Strip any previous expansion plus the raw "lora_rows" widget value so stale rows can
+    // never linger in the prompt. Match ONLY the row keys (lora_rows / lora_<digits>): the
+    // required "lora_folder" widget input also starts with "lora_", and deleting it makes
+    // the backend reject the prompt ("Required input is missing: lora_folder").
     for (const k of Object.keys(inputs)) {
-      if (k.startsWith("lora_")) delete inputs[k];
+      if (k === "lora_rows" || /^lora_\d+$/.test(k)) delete inputs[k];
     }
     const rows = rowsWidget.value?.rows || [];
     rows.forEach((row, i) => {
